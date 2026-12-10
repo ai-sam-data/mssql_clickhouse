@@ -1,0 +1,32 @@
+databases:
+  source:
+    server: "${MSSQL_SERVER}"
+    database: "${MSSQL_DATABASE}"
+    user: "${MSSQL_USER}"
+    password: "${MSSQL_PASSWORD}"
+
+  postgresql:
+    host: "${POSTGRES_HOST}"
+    port: 5432
+    database: "${POSTGRES_DATABASE}"
+    user: "${POSTGRES_USER}"
+    password: "${POSTGRES_PASSWORD}"
+    schema: "public"
+
+  target:
+    host: "${CLICKHOUSE_HOST}"
+    port: 8123
+    database: "${CLICKHOUSE_DATABASE}"
+    user: "${CLICKHOUSE_USER}"
+    password: "${CLICKHOUSE_PASSWORD}"
+
+quickhouse: full
+
+table_types:
+  - sample
+
+sample:
+  where_clause: "1=1"
+  mode: full
+  tables:
+    - YOUR_TABLE_NAME

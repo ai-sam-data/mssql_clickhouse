@@ -1,0 +1,166 @@
+from contextlib import closing
+
+import quickhouse as qh
+import pyarrow as pa
+import pyarrow.compute as pc
+from alive_progress import alive_bar
+from loguru import logger
+
+from src.connection import mssql_connection, postgresql_connection, quickhouse
+from src.settings import (
+    POSTGRES_CONNECTION,
+    SOURCE_CONNECTION,
+    TARGET_CONNECTION,
+    get_migration_config,
+    postgres_schema,
+    source_db,
+    table_types,
+    target_db,
+)
+
+
+def _quoted_identifier(name: str) -> str:
+    """Quote a PostgreSQL identifier, preserving mixed-case table names."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def mssql_query(db: str, table_name: str, where_clause: str | None = None) -> str:
+    where = f"WHERE {where_clause}" if where_clause else ""
+    return f"SELECT * FROM [{db}].[dbo].[{table_name}] {where}"
+
+
+def postgresql_query(schema: str, table_name: str) -> str:
+    return f"SELECT * FROM {_quoted_identifier(schema)}.{_quoted_identifier(table_name)}"
+
+
+def postgres_compatible_reader(reader: pa.RecordBatchReader) -> tuple[pa.RecordBatchReader, list[str]]:
+
+    time_columns = [
+        field.name
+        for field in reader.schema
+        if pa.types.is_time32(field.type) or pa.types.is_time64(field.type)
+    ]
+    if not time_columns:
+        return reader, []
+
+    fields = [
+        pa.field(
+            field.name,
+            pa.string() if pa.types.is_time32(field.type) or pa.types.is_time64(field.type) else field.type,
+            nullable=field.nullable,
+            metadata=field.metadata,
+        )
+        for field in reader.schema
+    ]
+    schema = pa.schema(fields, metadata=reader.schema.metadata)
+
+    def converted_batches():
+        for batch in reader:
+            arrays = [
+                pc.cast(batch.column(index), pa.string())
+                if pa.types.is_time32(field.type) or pa.types.is_time64(field.type)
+                else batch.column(index)
+                for index, field in enumerate(reader.schema)
+            ]
+            yield pa.RecordBatch.from_arrays(arrays, schema=schema)
+
+    return pa.RecordBatchReader.from_batches(schema, converted_batches()), time_columns
+
+
+def migrate_mssql_to_postgresql(
+    source_table: str,
+    staging_table: str,
+    where_clause: str | None,
+) -> None:
+    logger.info(
+        f"Stage 1/2: MSSQL {source_db}.{source_table} "
+        f"→ PostgreSQL {postgres_schema}.{staging_table}"
+    )
+
+    with (
+        closing(mssql_connection(SOURCE_CONNECTION)) as source_conn,
+        closing(postgresql_connection(POSTGRES_CONNECTION)) as staging_conn,
+    ):
+        with closing(source_conn.cursor()) as source_cur, closing(staging_conn.cursor()) as staging_cur:
+            source_cur.execute(mssql_query(source_db, source_table, where_clause))
+
+            with alive_bar(None, title="MSSQL → PostgreSQL", spinner="dots", enrich_print=False) as bar:
+                reader = source_cur.fetch_record_batch()
+                reader, converted_time_columns = postgres_compatible_reader(reader)
+                if converted_time_columns:
+                    logger.warning(
+                        "Converting SQL Server TIME columns to text for PostgreSQL ADBC: "
+                        f"{', '.join(converted_time_columns)}"
+                    )
+                staging_cur.adbc_ingest(
+                    staging_table,
+                    reader,
+                    mode="replace",
+                    db_schema_name=postgres_schema,
+                )
+                staging_conn.commit()
+                bar()
+
+    logger.success(
+        f"Stage 1/2 complete: {source_table} → PostgreSQL.{postgres_schema}.{staging_table}"
+    )
+
+
+def migrate_postgresql_to_clickhouse(
+    staging_table: str,
+    target_table: str,
+    mode: str,
+) -> None:
+    logger.info(
+        f"Stage 2/2: PostgreSQL {postgres_schema}.{staging_table} "
+        f"→ ClickHouse {target_db}.{target_table}"
+    )
+    destination = quickhouse(TARGET_CONNECTION)
+
+    with closing(postgresql_connection(POSTGRES_CONNECTION)) as staging_conn:
+        with closing(staging_conn.cursor()) as staging_cur:
+            staging_cur.execute(postgresql_query(postgres_schema, staging_table))
+            with alive_bar(None, title="PostgreSQL → ClickHouse", spinner="dots", enrich_print=False) as bar:
+                reader = staging_cur.fetch_record_batch()
+                result = qh.from_pandas(
+                    reader,
+                    destination,
+                    dest_table=target_table,
+                    mode=mode,
+                )
+                bar()
+
+    logger.success(f"Stage 2/2 complete: {staging_table} → {target_table}: {result}")
+
+
+def migrate_table(
+    source_table: str,
+    target_table: str,
+    where_clause: str | None,
+    mode: str,
+) -> None:
+    migrate_mssql_to_postgresql(
+        source_table=source_table,
+        staging_table=target_table,
+        where_clause=where_clause,
+    )
+    migrate_postgresql_to_clickhouse(
+        staging_table=target_table,
+        target_table=target_table,
+        mode=mode,
+    )
+
+
+def run_migration(tables: list[str], where_clause: str | None, mode: str) -> None:
+    logger.info(f"Starting two-stage migration for {len(tables)} tables")
+    for index, table in enumerate(tables, start=1):
+        logger.info(f"Processing table {index}/{len(tables)}: {table}")
+        migrate_table(table, table, where_clause, mode)
+    logger.success("All configured tables completed both migration stages")
+
+
+def start_migration() -> None:
+    for table_type in table_types:
+        logger.info(f"Migration group: {table_type}")
+        tables, where_clause, mode = get_migration_config(table_type)
+        run_migration(tables=tables, where_clause=where_clause, mode=mode)

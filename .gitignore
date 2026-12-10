@@ -1,0 +1,22 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local credentials and runtime output
+/config/config.yml
+/config/dashboard.yml
+/config/test_config.yml
+*.log
+pid.txt
+
+# Older standalone migration scripts kept in the local legacy branch
+/src/clickhouse_table_validation.py
+/src/pipeline_main.py
+/src/pipeline_quickhouse.py
