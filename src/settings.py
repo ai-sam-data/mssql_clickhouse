@@ -54,12 +54,22 @@ qh_mode=CONFIG["quickhouse"]
 
 table_types=CONFIG["table_types"]
 
+DEFAULT_INCREMENTAL_KEYS = {
+    "T_StoreCoverage": ["MID"],
+    "Mapping_JourneyPlan": ["Id"],
+    "T_StockSingleKPI": ["Id"],
+    "T_ShareOfShelfChild": ["Id"],
+    "T_ShareOfShelfHeader": ["SOSId"],
+    "Mapping_StoreShareOfShelfTarget": ["Id"],
+}
+
 
 def get_migration_config(table_type: str):
     migration_config = CONFIG[table_type]
 
     tables = migration_config["tables"]
     where = migration_config["where_clause"]
-    mode = migration_config["mode"]
+    mode = "full" if table_type.casefold() == "master" else "incremental"
+    keys = DEFAULT_INCREMENTAL_KEYS | migration_config.get("keys", {})
 
-    return tables, where, mode
+    return tables, where, mode, keys

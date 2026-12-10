@@ -110,6 +110,7 @@ def migrate_postgresql_to_clickhouse(
     staging_table: str,
     target_table: str,
     mode: str,
+    key: list[str] | None,
 ) -> None:
     logger.info(
         f"Stage 2/2: PostgreSQL {postgres_schema}.{staging_table} "
@@ -122,11 +123,21 @@ def migrate_postgresql_to_clickhouse(
             staging_cur.execute(postgresql_query(postgres_schema, staging_table))
             with alive_bar(None, title="PostgreSQL → ClickHouse", spinner="dots", enrich_print=False) as bar:
                 reader = staging_cur.fetch_record_batch()
+                sync_options = {
+                    "dest_table": target_table,
+                    "mode": mode,
+                }
+                if mode == "incremental":
+                    if not key:
+                        raise ValueError(
+                            f"Incremental ClickHouse load for {target_table} requires a configured unique key"
+                        )
+                    sync_options["key"] = key
+
                 result = qh.from_pandas(
                     reader,
                     destination,
-                    dest_table=target_table,
-                    mode=mode,
+                    **sync_options,
                 )
                 bar()
 
@@ -138,6 +149,7 @@ def migrate_table(
     target_table: str,
     where_clause: str | None,
     mode: str,
+    key: list[str] | None,
 ) -> None:
     migrate_mssql_to_postgresql(
         source_table=source_table,
@@ -148,19 +160,25 @@ def migrate_table(
         staging_table=target_table,
         target_table=target_table,
         mode=mode,
+        key=key,
     )
 
 
-def run_migration(tables: list[str], where_clause: str | None, mode: str) -> None:
+def run_migration(
+    tables: list[str],
+    where_clause: str | None,
+    mode: str,
+    keys: dict[str, list[str]],
+) -> None:
     logger.info(f"Starting two-stage migration for {len(tables)} tables")
     for index, table in enumerate(tables, start=1):
         logger.info(f"Processing table {index}/{len(tables)}: {table}")
-        migrate_table(table, table, where_clause, mode)
+        migrate_table(table, table, where_clause, mode, keys.get(table))
     logger.success("All configured tables completed both migration stages")
 
 
 def start_migration() -> None:
     for table_type in table_types:
         logger.info(f"Migration group: {table_type}")
-        tables, where_clause, mode = get_migration_config(table_type)
-        run_migration(tables=tables, where_clause=where_clause, mode=mode)
+        tables, where_clause, mode, keys = get_migration_config(table_type)
+        run_migration(tables=tables, where_clause=where_clause, mode=mode, keys=keys)
