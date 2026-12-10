@@ -33,6 +33,37 @@ def postgresql_query(schema: str, table_name: str) -> str:
     return f"SELECT * FROM {_quoted_identifier(schema)}.{_quoted_identifier(table_name)}"
 
 
+def clickhouse_compatible_frame(reader: pa.RecordBatchReader) -> tuple[pa.Table, list[str]]:
+    """Keep out-of-range source dates intact as text for ClickHouse."""
+    frame = reader.read_all()
+    text_columns = []
+
+    for index, field in enumerate(frame.schema):
+        if not (
+            pa.types.is_timestamp(field.type)
+            or pa.types.is_date32(field.type)
+            or pa.types.is_date64(field.type)
+        ):
+            continue
+
+        column = frame.column(index)
+        bounds = pc.min_max(column)
+        outside_clickhouse_range = any(
+            (value := bounds[edge].as_py()) is not None
+            and not 1900 <= value.year <= 2299
+            for edge in ("min", "max")
+        )
+        if outside_clickhouse_range:
+            frame = frame.set_column(
+                index,
+                pa.field(field.name, pa.string(), nullable=field.nullable),
+                pc.cast(column, pa.string()),
+            )
+            text_columns.append(field.name)
+
+    return frame, text_columns
+
+
 def postgres_compatible_reader(reader: pa.RecordBatchReader) -> tuple[pa.RecordBatchReader, list[str]]:
 
     time_columns = [
@@ -123,6 +154,12 @@ def migrate_postgresql_to_clickhouse(
             staging_cur.execute(postgresql_query(postgres_schema, staging_table))
             with alive_bar(None, title="PostgreSQL → ClickHouse", spinner="dots", enrich_print=False) as bar:
                 reader = staging_cur.fetch_record_batch()
+                frame, text_columns = clickhouse_compatible_frame(reader)
+                if text_columns:
+                    logger.warning(
+                        "Converting out-of-range date/time columns to text to preserve their values: "
+                        f"{', '.join(text_columns)}"
+                    )
                 sync_options = {
                     "dest_table": target_table,
                     "mode": mode,
@@ -135,7 +172,7 @@ def migrate_postgresql_to_clickhouse(
                     sync_options["key"] = key
 
                 result = qh.from_pandas(
-                    reader,
+                    frame,
                     destination,
                     **sync_options,
                 )

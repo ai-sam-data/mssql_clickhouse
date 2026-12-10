@@ -15,3 +15,5 @@ Two-stage table migration: Microsoft SQL Server → PostgreSQL staging via ADBC,
 4. Run the migration with `uv run .\main.py` on Windows or `uv run python main.py` on Linux/macOS.
 
 The PostgreSQL staging tables are replaced on each run. Incremental ClickHouse loads use the table's configured unique key; add custom keys under each non-master group's `keys` section.
+
+Date or timestamp columns containing values outside ClickHouse's supported range are stored as text so their original values are preserved.
