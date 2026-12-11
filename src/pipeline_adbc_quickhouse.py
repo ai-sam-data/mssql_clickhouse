@@ -13,12 +13,15 @@ from src.settings import (
     POSTGRES_CONNECTION,
     SOURCE_CONNECTION,
     TARGET_CONNECTION,
+    FULL_REPLACE_TABLES,
     get_migration_config,
     postgres_schema,
     source_db,
     table_types,
     target_db,
 )
+
+_FULL_REPLACE_TABLE_NAMES = {name.casefold() for name in FULL_REPLACE_TABLES}
 
 
 def _quoted_identifier(name: str) -> str:
@@ -303,8 +306,13 @@ def run_migration(
 ) -> None:
     logger.info(f"Starting two-stage migration for {len(tables)} tables")
     for index, table in enumerate(tables, start=1):
-        logger.info(f"Processing table {index}/{len(tables)}: {table}")
-        migrate_table(table, table, where_clause, mode, keys.get(table))
+        table_mode = (
+            "full" if table.casefold() in _FULL_REPLACE_TABLE_NAMES else mode
+        )
+        logger.info(
+            f"Processing table {index}/{len(tables)}: {table} (ClickHouse mode={table_mode})"
+        )
+        migrate_table(table, table, where_clause, table_mode, keys.get(table))
     logger.success("All configured tables completed both migration stages")
 
 

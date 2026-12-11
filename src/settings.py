@@ -63,6 +63,8 @@ DEFAULT_INCREMENTAL_KEYS = {
     "Mapping_StoreShareOfShelfTarget": ["Id"],
 }
 
+FULL_REPLACE_TABLES = {"T_Visibility"}
+
 
 def get_migration_config(table_type: str):
     migration_config = CONFIG[table_type]
