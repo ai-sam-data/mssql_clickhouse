@@ -1,4 +1,6 @@
 from contextlib import closing
+from datetime import date, datetime, time
+from decimal import Decimal
 
 import quickhouse as qh
 import pyarrow as pa
@@ -27,6 +29,42 @@ def _quoted_identifier(name: str) -> str:
 def mssql_query(db: str, table_name: str, where_clause: str | None = None) -> str:
     where = f"WHERE {where_clause}" if where_clause else ""
     return f"SELECT * FROM [{db}].[dbo].[{table_name}] {where}"
+
+
+MSSQL_BATCH_SIZE = 50_000
+
+
+def _mssql_literal(value) -> str:
+    """Render a value read from SQL Server as a safe SQL Server literal."""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float, Decimal)):
+        return str(value)
+    if isinstance(value, (date, datetime, time)):
+        value = value.isoformat()
+    if isinstance(value, str):
+        return "N'" + value.replace("'", "''") + "'"
+    raise TypeError(f"Unsupported MSSQL batch key value type: {type(value).__name__}")
+
+
+def mssql_batch_query(
+    db: str,
+    table_name: str,
+    key: str,
+    last_value,
+    where_clause: str | None = None,
+) -> str:
+    """Read a bounded page, advancing by a unique, non-null key."""
+    predicates = [f"({where_clause})"] if where_clause else []
+    if last_value is not None:
+        quoted_key = f"[{key.replace(']', ']]')}]"
+        predicates.append(f"{quoted_key} > {_mssql_literal(last_value)}")
+    where = " WHERE " + " AND ".join(predicates) if predicates else ""
+    quoted_key = f"[{key.replace(']', ']]')}]"
+    return (
+        f"SELECT TOP ({MSSQL_BATCH_SIZE}) * FROM [{db}].[dbo].[{table_name}]"
+        f"{where} ORDER BY {quoted_key}"
+    )
 
 
 def postgresql_query(schema: str, table_name: str) -> str:
@@ -102,6 +140,7 @@ def migrate_mssql_to_postgresql(
     source_table: str,
     staging_table: str,
     where_clause: str | None,
+    batch_key: str | None = None,
 ) -> None:
     logger.info(
         f"Stage 1/2: MSSQL {source_db}.{source_table} "
@@ -113,24 +152,78 @@ def migrate_mssql_to_postgresql(
         closing(postgresql_connection(POSTGRES_CONNECTION)) as staging_conn,
     ):
         with closing(source_conn.cursor()) as source_cur, closing(staging_conn.cursor()) as staging_cur:
-            source_cur.execute(mssql_query(source_db, source_table, where_clause))
-
             with alive_bar(None, title="MSSQL → PostgreSQL", spinner="dots", enrich_print=False) as bar:
-                reader = source_cur.fetch_record_batch()
-                reader, converted_time_columns = postgres_compatible_reader(reader)
-                if converted_time_columns:
-                    logger.warning(
-                        "Converting SQL Server TIME columns to text for PostgreSQL ADBC: "
-                        f"{', '.join(converted_time_columns)}"
+                if batch_key:
+                    last_value = None
+                    first_batch = True
+                    batch_number = 0
+                    while True:
+                        source_cur.execute(
+                            mssql_batch_query(
+                                source_db,
+                                source_table,
+                                batch_key,
+                                last_value,
+                                where_clause,
+                            )
+                        )
+                        reader = source_cur.fetch_record_batch()
+                        reader, converted_time_columns = postgres_compatible_reader(reader)
+                        if converted_time_columns and first_batch:
+                            logger.warning(
+                                "Converting SQL Server TIME columns to text for PostgreSQL ADBC: "
+                                f"{', '.join(converted_time_columns)}"
+                            )
+                        frame = reader.read_all()
+                        if frame.num_rows == 0:
+                            if first_batch:
+                                staging_cur.adbc_ingest(
+                                    staging_table,
+                                    frame,
+                                    mode="replace",
+                                    db_schema_name=postgres_schema,
+                                )
+                                staging_conn.commit()
+                            break
+
+                        key_index = frame.schema.get_field_index(batch_key)
+                        if key_index < 0:
+                            raise ValueError(
+                                f"Batch key {batch_key!r} is missing from {source_table}"
+                            )
+                        next_value = frame.column(key_index)[-1].as_py()
+                        staging_cur.adbc_ingest(
+                            staging_table,
+                            frame,
+                            mode="replace" if first_batch else "append",
+                            db_schema_name=postgres_schema,
+                        )
+                        staging_conn.commit()
+                        first_batch = False
+                        batch_number += 1
+                        last_value = next_value
+                        bar(frame.num_rows)
+                        logger.info(
+                            f"MSSQL batch {batch_number} for {source_table}: "
+                            f"{frame.num_rows:,} rows; last {batch_key}={last_value}"
+                        )
+                else:
+                    source_cur.execute(mssql_query(source_db, source_table, where_clause))
+                    reader = source_cur.fetch_record_batch()
+                    reader, converted_time_columns = postgres_compatible_reader(reader)
+                    if converted_time_columns:
+                        logger.warning(
+                            "Converting SQL Server TIME columns to text for PostgreSQL ADBC: "
+                            f"{', '.join(converted_time_columns)}"
+                        )
+                    staging_cur.adbc_ingest(
+                        staging_table,
+                        reader,
+                        mode="replace",
+                        db_schema_name=postgres_schema,
                     )
-                staging_cur.adbc_ingest(
-                    staging_table,
-                    reader,
-                    mode="replace",
-                    db_schema_name=postgres_schema,
-                )
-                staging_conn.commit()
-                bar()
+                    staging_conn.commit()
+                    bar()
 
     logger.success(
         f"Stage 1/2 complete: {source_table} → PostgreSQL.{postgres_schema}.{staging_table}"
@@ -192,6 +285,7 @@ def migrate_table(
         source_table=source_table,
         staging_table=target_table,
         where_clause=where_clause,
+        batch_key=key[0] if key and len(key) == 1 else None,
     )
     migrate_postgresql_to_clickhouse(
         staging_table=target_table,
